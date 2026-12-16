@@ -1,0 +1,74 @@
+name: Sync Upstream Repository
+
+on:
+  workflow_dispatch:
+  schedule:
+    # 每天 10:17（上海时间）从 nickrunning/wechat-selkies 同步 master
+    - cron: '17 2 * * *'
+
+permissions:
+  contents: write
+  actions: write
+
+concurrency:
+  group: sync-upstream
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    if: github.repository == 'dangzhuotong/wechat-selkies'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout fork
+        uses: actions/checkout@v6
+        with:
+          ref: master
+          fetch-depth: 0
+
+      - name: Fetch upstream
+        run: |
+          git remote add upstream https://github.com/nickrunning/wechat-selkies.git
+          git fetch upstream master
+
+      - name: Merge upstream master
+        id: merge
+        run: |
+          before="$(git rev-parse HEAD)"
+          if git merge-base --is-ancestor upstream/master HEAD; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            echo "Already contains upstream/master."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if git merge-base --is-ancestor HEAD upstream/master; then
+            git merge --ff-only upstream/master
+          else
+            if ! git merge --no-edit upstream/master; then
+              git merge --abort || true
+              echo "Upstream merge conflicted. Left master unchanged."
+              exit 1
+            fi
+          fi
+          after="$(git rev-parse HEAD)"
+          if [ "$before" = "$after" ]; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          git push origin HEAD:master
+          echo "changed=true" >> "$GITHUB_OUTPUT"
+          git diff --name-only "$before" "$after" > /tmp/changed-files.txt
+          echo "Updated files:"
+          cat /tmp/changed-files.txt
+
+      # Pushes made with GITHUB_TOKEN do not trigger other push workflows.
+      - name: Trigger Docker image build
+        if: steps.merge.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if grep -Eq '^(versions/upstream.env|Dockerfile|\.dockerignore|root/|\.github/tests/test-volume-migration\.sh|\.github/workflows/docker\.yml)' /tmp/changed-files.txt; then
+            gh workflow run docker.yml --repo "$GITHUB_REPOSITORY" --ref master
+          else
+            echo "No image-related files changed; skip Docker build."
+          fi
